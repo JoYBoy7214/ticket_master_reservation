@@ -14,10 +14,12 @@ import (
 type MockRedis struct {
 	mu           sync.Mutex
 	inventory    int64
-	sequence     int64             // Monotonic counter for strict First-Come, First-Served (FCFS)
-	idempotency  map[string]string // Key -> Status (e.g., "RESERVED", "CONFIRMED")
-	reservations map[string]time.Time
-	orderStatus  map[string]string // Tracks state: RESERVED, CONFIRMED, CANCELLED, EXPIRED
+	sequence     int64                   // Monotonic counter for strict First-Come, First-Served (FCFS)
+	idempotency  map[string]string       // Key -> Status (e.g., "RESERVED", "CONFIRMED")
+	reservations map[string]time.Time    // Simulates Redis ZSET (score = expiry timestamp)
+	orderStatus  map[string]string       // Tracks state: RESERVED, CONFIRMED, CANCELLED, EXPIRED
+	orderStream  chan PaymentEvent       // Simulates Redis Stream (XADD) living INSIDE Redis RAM
+	pel          map[string]PaymentEvent // Simulates Redis Stream Pending Entries List (un-ACKed messages)
 }
 
 func NewMockRedis(initialStock int64) *MockRedis {
@@ -26,54 +28,163 @@ func NewMockRedis(initialStock int64) *MockRedis {
 		idempotency:  make(map[string]string),
 		reservations: make(map[string]time.Time),
 		orderStatus:  make(map[string]string),
+		orderStream:  make(chan PaymentEvent, 1000),
+		pel:          make(map[string]PaymentEvent),
 	}
 }
 
-// Decr simulates Redis atomic DECR
-func (r *MockRedis) Decr(ctx context.Context, key string) (int64, error) {
+/*
+PRODUCTION REDIS LUA SCRIPT (Executed via redisClient.Eval in Go):
+------------------------------------------------------------------
+-- KEYS[1] = "idempotency:" .. idempKey
+-- KEYS[2] = "inventory:VIP_TICKETS"
+-- KEYS[3] = "sequence:VIP_TICKETS"
+-- KEYS[4] = "reservations:zset"
+-- KEYS[5] = "orders:stream"
+-- ARGV[1] = orderID, ARGV[2] = userID, ARGV[3] = expiryUnix, ARGV[4] = cardBehavior
+
+-- Step 1: Idempotency Check (SETNX)
+if redis.call("EXISTS", KEYS[1]) == 1 then
+    return {err = "DUPLICATE_REQUEST"}
+end
+
+-- Step 2: Check Inventory
+local stock = tonumber(redis.call("GET", KEYS[2]) or "0")
+if stock <= 0 then
+    return {err = "SOLD_OUT"}
+end
+
+-- Step 3: Decrement Stock & Increment FCFS Sequence
+local remaining = redis.call("DECR", KEYS[2])
+local seq = redis.call("INCR", KEYS[3])
+
+-- Step 4: Lock Idempotency & Add to ZSET Expiry Index
+redis.call("SET", KEYS[1], "RESERVED", "EX", 86400)
+redis.call("ZADD", KEYS[4], ARGV[3], ARGV[1])
+
+-- Step 5: Append to Redis Stream (XADD) INSIDE the same Redis memory & thread!
+-- Because this is an internal Redis data structure, it CANNOT be "down" if Step 3 succeeded!
+redis.call("XADD", KEYS[5], "*",
+    "order_id", ARGV[1],
+    "user_id", ARGV[2],
+    "seq", seq,
+    "idemp_key", KEYS[1],
+    "card", ARGV[4]
+)
+
+return {seq, remaining}
+*/
+
+// AtomicClaimAndStream simulates the exact single-threaded Redis Lua Script above.
+func (r *MockRedis) AtomicClaimAndStream(
+	ctx context.Context,
+	userID, orderID, idempKey, cardBehavior string,
+	holdTTL time.Duration,
+) (seq int64, remaining int64, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// 1. Idempotency Gate
+	if status, exists := r.idempotency[idempKey]; exists {
+		return 0, r.inventory, fmt.Errorf("%w (current status: %s)", ErrDuplicateRequest, status)
+	}
+
+	// 2. Inventory Check & Decrement
+	if r.inventory <= 0 {
+		return 0, 0, ErrSoldOut
+	}
 	r.inventory--
-	return r.inventory, nil
-}
+	remaining = r.inventory
 
-// NextSequence generates a strictly increasing FCFS sequence number atomically (Redis INCR)
-func (r *MockRedis) NextSequence() int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	// 3. Stamp Strict FCFS Sequence Number
 	r.sequence++
-	return r.sequence
+	seq = r.sequence
+
+	// 4. Register ZSET Hold Window & Idempotency State
+	r.idempotency[idempKey] = "RESERVED"
+	r.reservations[orderID] = time.Now().Add(holdTTL)
+	r.orderStatus[orderID] = "RESERVED"
+
+	// 5. Append to Redis Stream (XADD) atomically inside the same Redis RAM!
+	event := PaymentEvent{
+		OrderID:        orderID,
+		UserID:         userID,
+		SequenceNum:    seq,
+		IdempotencyKey: idempKey,
+		SimulateCard:   cardBehavior,
+	}
+	r.orderStream <- event
+	// Track in Pending Entries List (PEL) until worker explicitly calls XACK
+	r.pel[orderID] = event
+
+	return seq, remaining, nil
 }
 
-// Incr simulates Redis atomic INCR (used for rollbacks)
-func (r *MockRedis) Incr(ctx context.Context, key string) (int64, error) {
+// XAck simulates Redis `XACK orders:stream consumer_group msg_id`.
+// Only when the worker finishes updating Postgres does it remove the message from the PEL.
+func (r *MockRedis) XAck(orderID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.pel, orderID)
+}
+
+func NewMockRedis(initialStock int64) *MockRedis {
+	return &MockRedis{
+		inventory:    initialStock,
+		idempotency:  make(map[string]string),
+		reservations: make(map[string]time.Time),
+		orderStatus:  make(map[string]string),
+		orderStream:  make(chan PaymentEvent, 1000),
+	}
+}
+
+// AtomicClaimAndStream simulates a single Redis Lua Script (EVAL) that executes:
+// 1. SETNX idempotency_key
+// 2. DECR inventory
+// 3. INCR sequence_num
+// 4. ZADD reservations_zset expiry_time order_id
+// 5. XADD orders_stream * payload
+// Because Redis runs Lua scripts atomically, it is impossible for the Go process to crash
+// halfway through and leak inventory or drop the queue message (eliminates the Dual-Write problem!).
+func (r *MockRedis) AtomicClaimAndStream(
+	ctx context.Context,
+	userID, orderID, idempKey, cardBehavior string,
+	holdTTL time.Duration,
+) (seq int64, remaining int64, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.inventory++
-	return r.inventory, nil
-}
-
-// SetNX simulates Redis SET key value NX EX (Set if Not Exists with Expiry)
-func (r *MockRedis) SetNX(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if _, exists := r.idempotency[key]; exists {
-		return false, nil // Duplicate request detected
+	// 1. Idempotency Gate
+	if status, exists := r.idempotency[idempKey]; exists {
+		return 0, r.inventory, fmt.Errorf("%w (current status: %s)", ErrDuplicateRequest, status)
 	}
 
-	r.idempotency[key] = "RESERVED"
-	return true, nil
-}
+	// 2. Inventory Check & Decrement
+	if r.inventory <= 0 {
+		return 0, 0, ErrSoldOut
+	}
+	r.inventory--
+	remaining = r.inventory
 
-// PutHold records a temporary hold with a TTL timestamp
-func (r *MockRedis) PutHold(orderID string, ttl time.Duration) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.reservations[orderID] = time.Now().Add(ttl)
+	// 3. Stamp Strict FCFS Sequence Number
+	r.sequence++
+	seq = r.sequence
+
+	// 4. Register ZSET Hold Window & Idempotency State
+	r.idempotency[idempKey] = "RESERVED"
+	r.reservations[orderID] = time.Now().Add(holdTTL)
 	r.orderStatus[orderID] = "RESERVED"
+
+	// 5. Append to Redis Stream (XADD) atomically inside the same transaction!
+	r.orderStream <- PaymentEvent{
+		OrderID:        orderID,
+		UserID:         userID,
+		SequenceNum:    seq,
+		IdempotencyKey: idempKey,
+		SimulateCard:   cardBehavior,
+	}
+
+	return seq, remaining, nil
 }
 
 // ExpireStaleReservations sweeps expired holds and restores inventory atomically.
@@ -251,20 +362,18 @@ func (s *MockStripe) Charge(userID, idempKey, cardBehavior string) error {
 
 // ReservationEngine handles the high-concurrency ticket claim logic
 type ReservationEngine struct {
-	redis      *MockRedis
-	postgres   *MockPostgres
-	stripe     *MockStripe
-	orderQueue chan PaymentEvent // Ordered FIFO partition queue
-	dlq        chan PaymentEvent // Dead Letter Queue for unrecoverable poison pills
+	redis    *MockRedis
+	postgres *MockPostgres
+	stripe   *MockStripe
+	dlq      chan PaymentEvent // Dead Letter Queue for unrecoverable poison pills
 }
 
 func NewReservationEngine(redis *MockRedis, pg *MockPostgres, stripe *MockStripe) *ReservationEngine {
 	return &ReservationEngine{
-		redis:      redis,
-		postgres:   pg,
-		stripe:     stripe,
-		orderQueue: make(chan PaymentEvent, 1000),
-		dlq:        make(chan PaymentEvent, 100),
+		redis:    redis,
+		postgres: pg,
+		stripe:   stripe,
+		dlq:      make(chan PaymentEvent, 100),
 	}
 }
 
@@ -273,47 +382,26 @@ var (
 	ErrDuplicateRequest = errors.New("duplicate request detected: charge already in progress")
 )
 
-// ClaimTicket processes the user's attempt to secure a ticket in strict FCFS order
+// ClaimTicket executes a single atomic Redis Lua transaction to reserve the ticket AND enqueue the event.
+// Zero dual-write vulnerability!
 func (e *ReservationEngine) ClaimTicket(ctx context.Context, userID, orderID, idempotencyKey, cardBehavior string) error {
-	// 1. Idempotency Gate (Redis SETNX)
-	acquired, err := e.redis.SetNX(ctx, idempotencyKey, 10*time.Minute)
+	seq, remaining, err := e.redis.AtomicClaimAndStream(
+		ctx,
+		userID,
+		orderID,
+		idempotencyKey,
+		cardBehavior,
+		10*time.Minute,
+	)
 	if err != nil {
-		return fmt.Errorf("idempotency check failed: %w", err)
-	}
-	if !acquired {
-		return ErrDuplicateRequest
+		return err
 	}
 
-	// 2. Atomic Inventory Decrement (Redis DECR)
-	remaining, err := e.redis.Decr(ctx, "inventory:VIP_TICKETS")
-	if err != nil {
-		return fmt.Errorf("redis decr failed: %w", err)
-	}
-
-	// 3. Oversell Detection
-	if remaining < 0 {
-		_, _ = e.redis.Incr(ctx, "inventory:VIP_TICKETS")
-		return ErrSoldOut
-	}
-
-	// 4. Stamp strict FCFS Sequence Number & Register 10-minute hold window
-	seq := e.redis.NextSequence()
-	e.redis.PutHold(orderID, 10*time.Minute)
-
-	// 5. Enqueue into ordered FIFO partition for asynchronous Postgres + Stripe processing
-	e.orderQueue <- PaymentEvent{
-		OrderID:        orderID,
-		UserID:         userID,
-		SequenceNum:    seq,
-		IdempotencyKey: idempotencyKey,
-		SimulateCard:   cardBehavior,
-	}
-
-	log.Printf("[FCFS #%d | RESERVED] Order %s for %s. Stock left: %d. Queued for payment.", seq, orderID, userID, remaining)
+	log.Printf("[FCFS #%d | ATOMIC LUA+XADD] Order %s for %s. Stock left: %d. Appended to Redis Stream.", seq, orderID, userID, remaining)
 	return nil
 }
 
-// StartPaymentWorker processes the FIFO queue, enforces the Postgres State Machine,
+// StartPaymentWorker consumes from the Redis Stream (XREADGROUP), enforces the Postgres State Machine,
 // and survives Stripe outages via retry backoff without dropping orders.
 func (e *ReservationEngine) StartPaymentWorker(ctx context.Context, wg *sync.WaitGroup) {
 	wg.Add(1)
@@ -323,7 +411,7 @@ func (e *ReservationEngine) StartPaymentWorker(ctx context.Context, wg *sync.Wai
 			select {
 			case <-ctx.Done():
 				return
-			case event := <-e.orderQueue:
+			case event := <-e.redis.orderStream:
 				// 1. Ensure durable record exists in PostgreSQL (State: RESERVED)
 				e.postgres.UpsertOrder(OrderRecord{
 					OrderID:        event.OrderID,
@@ -345,7 +433,8 @@ func (e *ReservationEngine) StartPaymentWorker(ctx context.Context, wg *sync.Wai
 					// SUCCESS: Transition Postgres PAYMENT_PROCESSING -> PAID
 					_ = e.postgres.TransitionState(event.OrderID, StateProcessing, StatePaid)
 					e.redis.ConfirmOrder(event.OrderID, event.IdempotencyKey)
-					log.Printf("[FCFS #%d | PAID] Order %s committed to Postgres as PAID!", event.SequenceNum, event.OrderID)
+					e.redis.XAck(event.OrderID) // Explicitly XACK message in Redis Stream!
+					log.Printf("[FCFS #%d | PAID + XACK] Order %s committed to Postgres & ACKed in Stream!", event.SequenceNum, event.OrderID)
 					continue
 				}
 
@@ -353,13 +442,14 @@ func (e *ReservationEngine) StartPaymentWorker(ctx context.Context, wg *sync.Wai
 				if errors.Is(err, ErrStripeDown) {
 					retries := e.postgres.IncrementRetry(event.OrderID)
 					if retries <= 3 {
-						log.Printf("[STRIPE OUTAGE - RETRY %d/3] Order %s (%s) paused. Re-queueing without dropping order...", retries, event.OrderID, event.UserID)
+						log.Printf("[STRIPE OUTAGE - RETRY %d/3] Order %s (%s) paused. Un-ACKed in PEL; re-delivering...", retries, event.OrderID, event.UserID)
 						go func(ev PaymentEvent) {
 							time.Sleep(80 * time.Millisecond) // Simulated exponential backoff
-							e.orderQueue <- ev
+							e.redis.orderStream <- ev
 						}(event)
 					} else {
 						log.Printf("[DLQ ALERT] Order %s exhausted retries during outage. Moving to DLQ!", event.OrderID)
+						e.redis.XAck(event.OrderID)
 						e.dlq <- event
 					}
 					continue
@@ -368,6 +458,7 @@ func (e *ReservationEngine) StartPaymentWorker(ctx context.Context, wg *sync.Wai
 				// 5. Hard Card Decline (402): Transition Postgres -> FAILED & return ticket to Redis pool
 				_ = e.postgres.TransitionState(event.OrderID, StateProcessing, StateFailed)
 				_ = e.ReleaseTicket(ctx, event.OrderID, event.IdempotencyKey, err.Error())
+				e.redis.XAck(event.OrderID)
 			}
 		}
 	}()
