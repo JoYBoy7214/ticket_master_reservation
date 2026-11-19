@@ -1,0 +1,7 @@
+Notes for reference or thing I found fascinating 
+
+1) How redis deals with order of execution 
+    
+    if actually simple, for command execution redis act like single theard. Redis uses an OS multiplexer (epoll or kqueue) to pull commands off all open 
+    TCP sockets into a single queue. It executes each individual command to completion without ever pausing, so it can lead to race conditons between multiple 
+    TCP connections in the view of server-side code execution(i.e that is two goroutines trying to execute commands)
