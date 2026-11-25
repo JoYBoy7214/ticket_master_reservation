@@ -5,3 +5,10 @@ Notes for reference or thing I found fascinating
     if actually simple, for command execution redis act like single theard. Redis uses an OS multiplexer (epoll or kqueue) to pull commands off all open 
     TCP sockets into a single queue. It executes each individual command to completion without ever pausing, so it can lead to race conditons between multiple 
     TCP connections in the view of server-side code execution(i.e that is two goroutines trying to execute commands)
+
+2) Difference between the key that expires and that doesn't exists
+
+    For redis there is no difference between expires and exists because it just delete the expire keys so there is no we can identify a key if it entirely expires 
+
+3) using same key for multiple entities like (HoldsKey = "{holds}:VIP_TICKETS", zsetKey = "{holds}:zset") will store all the entities in same cluster so it will be 
+    easy to implement range queries using scores but it can lead to hot spots(all keys will stored in cluster will lead to over load on a cluster) 
