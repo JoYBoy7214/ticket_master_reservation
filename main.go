@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,15 +19,18 @@ var (
 )
 
 const (
-	InventoryKey        = "inventory:VIP_TICKETS"
-	HoldsKey            = "{holds}:VIP_TICKETS"
-	zsetKey             = "{holds}:zset"
+	InventoryKey = "{event:VIP_TICKETS}:inventory"
+	HoldsKey     = "{event:VIP_TICKETS}:holds"
+	ZSetKey      = "{event:VIP_TICKETS}:zset"
+	SequenceKey  = "{event:VIP_TICKETS}:seq"
+
 	RateLimitBucketSize = 3
 	RateLimitRefillRate = 1
 )
 
 type ReservationService struct {
 	rdb *redis.Client
+	mux sync.Mutex
 }
 
 // ============================================================================
@@ -113,32 +117,8 @@ func (s *ReservationService) RateLimitWithLua(ctx context.Context, userID string
 }
 
 // ============================================================================
-// DAY 3 INTERVIEW PROMPT: TEMPORARY CART HOLDS & DISTRIBUTED EXPIRY SWEEPER
+// DAY 3 COMPLETED IMPLEMENTATION: CART HOLDS & COMPETING EXPIRY SWEEPER
 // ============================================================================
-// Business Scenario:
-// When a user reserves a ticket, they have a strict window (`ttl`) to complete
-// payment.
-// - If they pay before `ttl` elapses (`ConfirmReservation`), the hold is
-//   permanently finalized and must NEVER be reclaimed by the expiry sweeper.
-// - If they abandon their browser and `ttl` elapses, our fleet of background
-//   sweeper workers (`SweepExpiredHolds`) must detect the expired hold,
-//   release the ticket back into `InventoryKey` ("inventory:VIP_TICKETS"),
-//   and clean up the hold state so another fan can buy the ticket.
-//
-// Constraints & Edge Cases You Must Handle:
-// 1. Multiple stateless Go servers run `SweepExpiredHolds` concurrently every
-//    100ms. Two sweepers must NEVER double-refund the same expired reservation!
-// 2. What if `ConfirmReservation` is called at the exact same millisecond that
-//    a sweeper worker is trying to expire that same `orderID`?
-//    - If the sweeper already expired it, `ConfirmReservation` MUST return an
-//      error (cannot confirm an expired hold!).
-//    - If `ConfirmReservation` succeeded first, the sweeper MUST NOT refund
-//      the ticket back to inventory!
-// ============================================================================
-
-// TODO 5A: ReserveWithHold
-// Atomically (or safely) claim 1 ticket from `InventoryKey` (respecting `idempKey`)
-// and register a temporary hold for `orderID` that expires after `ttl`.
 
 var reserveHoldLuaScript = redis.NewScript(`
 	local hold_key      = KEYS[1]
@@ -150,196 +130,437 @@ var reserveHoldLuaScript = redis.NewScript(`
 	local to_status = ARGV[2]
 	local ttl_ms    = tonumber(ARGV[3])
 
-	
 	local idemp_status = redis.call("GET", idemp_key)
 	if idemp_status then
 		return redis.error_reply("Duplicate request")
 	end
 
-	
 	local inventory = tonumber(redis.call("GET", inventory_key))
 	if not inventory or inventory <= 0 then
 		return redis.error_reply("Inventory is empty")
 	end
-	redis.call("SET", inventory_key, inventory - 1)
+	redis.call("DECR", inventory_key)
 
 	local t = redis.call("TIME")
 	local now_ms = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
 	local expire_at = now_ms + ttl_ms
-	
+
 	redis.call("SET", idemp_key, "RESERVED")
 	redis.call("PEXPIREAT", idemp_key, expire_at)
 
-	
-	redis.call("ZADD", zset_key, expire_at, order_id) --expire should be the first parameter 
+	redis.call("ZADD", zset_key, expire_at, order_id)
 	redis.call("HSET", hold_key, order_id, to_status)
 
 	return 1
 `)
 
 func (s *ReservationService) ReserveWithHold(ctx context.Context, orderID, idempKey string, ttl time.Duration) error {
-
 	return reserveHoldLuaScript.Run(
 		ctx,
 		s.rdb,
-		[]string{HoldsKey, InventoryKey, idempKey, zsetKey},
+		[]string{HoldsKey, InventoryKey, "{event:VIP_TICKETS}:idemp:" + idempKey, ZSetKey},
 		orderID,
 		"HOLD",
 		ttl.Milliseconds(),
 	).Err()
 }
 
-// TODO 5B: ConfirmReservation
-// Called when Stripe webhook succeeds. Finalize the hold for `orderID` so it can
-// never expire. Return an error if the hold does not exist or has already expired!
-
 var confirmLuaScript = redis.NewScript(`
-	local hold_key = KEYS[1]
+	local hold_key  = KEYS[1]
 	local idemp_key = KEYS[2]
-    local zset_key = KEYS[3]
+	local zset_key  = KEYS[3]
 
-	local order_key= ARGV[1]
+	local order_key = ARGV[1]
 
-	local order_status = redis.call("HGET",hold_key,order_key)
 	local expireAt = redis.call("ZSCORE", zset_key, order_key)
 
 	local t = redis.call("TIME")
 	local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 
-	if not expireAt then
+	if not expireAt or tonumber(expireAt) <= nowMs then
 		return redis.error_reply("Late payment")
 	end
 
-	if tonumber(expireAt) <= tonumber(nowMs) then
-		return redis.error_reply("Late payment")
-	end
+	redis.call("SET", idemp_key, "CONFIRMED")
+	redis.call("ZREM", zset_key, order_key)
+	redis.call("HSET", hold_key, order_key, "CONFIRMED")
 
-	redis.call("SET",idemp_key,"CONFIRMED")
-	redis.call("ZREM",zset_key,order_key)
-	redis.call("HSET",hold_key,order_key,"CONFIRMED")
-	
 	return 1
-	
-
 `)
 
 func (s *ReservationService) ConfirmReservation(ctx context.Context, orderID, idempKey string) error {
-	// YOUR CODE HERE
-
-	err := confirmLuaScript.Run(ctx, s.rdb, []string{HoldsKey, idempKey, zsetKey}, orderID).Err()
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return confirmLuaScript.Run(
+		ctx,
+		s.rdb,
+		[]string{HoldsKey, "{event:VIP_TICKETS}:idemp:" + idempKey, ZSetKey},
+		orderID,
+	).Err()
 }
 
-// TODO 5C: SweepExpiredHolds
-// Find all currently expired holds, atomically reclaim them, and return their
-// tickets to `InventoryKey`. Return the exact number of tickets reclaimed by
-// this specific sweeper call.
-
 var popExpiredWithValuesScript = redis.NewScript(`
-    local hold_key = KEYS[1]
-	local zset_key = KEYS[2]
-    local inventory_key =KEYS[3]
+	local hold_key      = KEYS[1]
+	local zset_key      = KEYS[2]
+	local inventory_key = KEYS[3]
 
-	local inventory= redis.call("GET",inventory_key)
 	local t = redis.call("TIME")
 	local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-   
-    local items= redis.call("ZRANGEBYSCORE",zset_key,"-inf",nowMs,"LIMIT",0,100)
 
-	if #items == 0 then 
+	local items = redis.call("ZRANGEBYSCORE", zset_key, "-inf", nowMs, "LIMIT", 0, 100)
+	if #items == 0 then
 		return 0
 	end
 
-	redis.call('ZREM', zset_key, unpack(items))
-	redis.call('HDEL', hold_key, unpack(items))
-
-	redis.call("SET",inventory_key,inventory+#items)
+	redis.call("ZREM", zset_key, unpack(items))
+	redis.call("HDEL", hold_key, unpack(items))
+	redis.call("INCRBY", inventory_key, #items)
 
 	return #items
 `)
 
 func (s *ReservationService) SweepExpiredHolds(ctx context.Context) (int64, error) {
-	// YOUR CODE HERE
-
-	reclaimed, err := popExpiredWithValuesScript.Run(ctx, s.rdb, []string{HoldsKey, zsetKey, InventoryKey}).Int()
+	reclaimed, err := popExpiredWithValuesScript.Run(
+		ctx,
+		s.rdb,
+		[]string{HoldsKey, ZSetKey, InventoryKey},
+	).Int64()
 	if err != nil {
 		return 0, err
 	}
-	return int64(reclaimed), err
+	return reclaimed, nil
+}
+
+// ============================================================================
+// DAY 4 INTERVIEW PROMPT: SINGLE-FLIGHT HOT PATH, STRICT FCFS & BENCHMARKING
+// ============================================================================
+// Business Scenario:
+// Our flash sale now requires strict First-Come, First-Served (FCFS) ranking:
+// every successful reservation must receive a unique, contiguous sequence
+// number (1, 2, 3, ..., N) with ZERO gaps, even when 500 fans click "Buy"
+// simultaneously, some users panic double-click, and some requests hit sold-out.
+//
+// Constraints & Edge Cases You Must Handle:
+// 1. Cluster Safety: All keys touched in your hot-path transaction must live
+//    in the same Redis Cluster hash slot.
+// 2. Sentinel Errors: Callers must be able to check `errors.Is(err, ErrSoldOut)`
+//    and `errors.Is(err, ErrDuplicateRequest)`.
+// 3. No Sequence Gaps: If a request is rejected (duplicate or sold out), the
+//    FCFS sequence counter MUST NOT be incremented.
+// 4. Idempotent Confirm: Stripe webhooks will retry `ConfirmReservation`
+//    multiple times for the same already-confirmed order. Retries must succeed
+//    without error and without leaking memory in Redis.
+// 5. Prove the Speedup: Implement BOTH a multi-round-trip version
+//    (`ClaimMultiRoundTrip`) and your single-flight Lua version
+//    (`ClaimSingleFlight`) so the harness can benchmark the real TCP latency
+//    difference against your local Redis container.
+// ============================================================================
+
+// TODO 6A: ClaimMultiRoundTrip
+// Perform idempotency check, inventory decrement, FCFS sequence increment,
+// and hold registration using separate Go -> Redis network calls (no Lua).
+// Return the assigned FCFS sequence number (1-indexed) or an error.
+func (s *ReservationService) ClaimMultiRoundTrip(ctx context.Context, orderID, idempKey string, ttl time.Duration) (int64, error) {
+
+	isExists, err := s.rdb.Exists(ctx, idempKey).Result()
+	if err != nil {
+		return 0, err
+	}
+	if isExists != 0 {
+		return 0, ErrDuplicateRequest
+	}
+
+	Insize, err := s.rdb.Decr(ctx, InventoryKey).Result()
+	if Insize < 0 {
+		s.rdb.Incr(ctx, InventoryKey)
+		return 0, ErrSoldOut
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	seq_no, err := s.rdb.Incr(ctx, SequenceKey).Result()
+	if err != nil {
+		return 0, err
+	}
+
+	err = s.rdb.Set(ctx, idempKey, "HOLD", ttl).Err()
+	if err != nil {
+		return 0, err
+	}
+
+	err = s.rdb.ZAdd(ctx, orderID, redis.Z{
+		Score:  float64(ttl),
+		Member: orderID,
+	}).Err()
+	if err != nil {
+		return 0, err
+	}
+
+	err = s.rdb.HSet(ctx, HoldsKey, orderID, "HOLD").Err()
+	if err != nil {
+		return 0, err
+	}
+
+	return seq_no, nil
+}
+
+// TODO 6B: ClaimSingleFlight
+// Collapse the entire hot path (idempotency + inventory + FCFS sequence + hold)
+// into ONE atomic Redis Lua script (`EVALSHA`).
+// Return the assigned FCFS sequence number (1-indexed) or a proper sentinel error
+// (`ErrDuplicateRequest` or `ErrSoldOut`).
+
+var singleFlightLuaScript = redis.NewScript(`
+    local hold_key      = KEYS[1]
+	local inventory_key = KEYS[2]
+	local idemp_key     = KEYS[3]
+	local zset_key      = KEYS[4]
+	local seq_key 		= KEYS[5]
+
+	local order_id  = ARGV[1]
+	local to_status = ARGV[2]
+	local ttl_ms    = tonumber(ARGV[3])
+
+	local idemp_status = redis.call("GET", idemp_key)
+	if idemp_status then
+		return redis.error_reply("ErrDuplicateRequest : Duplicate request")
+	end
+
+	local inventory = tonumber(redis.call("GET", inventory_key))
+	if not inventory or inventory <= 0 then
+		return redis.error_reply("ErrSoldOut : Inventory is empty")
+	end
+	redis.call("DECR", inventory_key)
+
+	local t = redis.call("TIME")
+	local now_ms = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
+	local expire_at = now_ms + ttl_ms
+
+	redis.call("SET", idemp_key, "RESERVED")
+	redis.call("PEXPIREAT", idemp_key, expire_at)
+
+	redis.call("ZADD", zset_key, expire_at, order_id)
+	redis.call("HSET", hold_key, order_id, to_status)
+
+	local seq_no=redis.call("INCR",seq_key)
+
+	return seq_no	
+`)
+
+func (s *ReservationService) ClaimSingleFlight(ctx context.Context, orderID, idempKey string, ttl time.Duration) (int64, error) {
+	// YOUR CODE HERE
+	raw_seq_no, err := singleFlightLuaScript.Run(
+		ctx,
+		s.rdb,
+		[]string{HoldsKey, InventoryKey, "{event:VIP_TICKETS}:idemp:" + idempKey, ZSetKey, SequenceKey},
+		orderID,
+		"HOLD",
+		ttl.Milliseconds(),
+	).Result()
+
+	if err != nil {
+		if strings.Contains(err.Error(), "ErrDuplicateRequest") {
+			return 0, ErrDuplicateRequest
+
+		} else if strings.Contains(err.Error(), "ErrSoldOut") {
+			return 0, ErrSoldOut
+		} else {
+			return 0, err
+		}
+	}
+
+	seq_no, _ := raw_seq_no.(int64)
+	//log.Println(seq_no)
+	return seq_no, nil
+}
+
+// TODO 6C: ConfirmReservationIdempotent
+// Fix the Day 3 double-webhook bug & permanent idempKey RAM leak!
+// - Valid active hold -> confirm it, remove from ZSET, set 24h TTL on idempKey.
+// - Already confirmed order (Stripe webhook retry) -> return nil (idempotent!).
+// - Missing or expired hold -> return an error.
+
+var ConfirmReservationIdempotentLuaScript = redis.NewScript(`
+   
+    local hold_key  = KEYS[1]
+	local idemp_key = KEYS[2]
+	local zset_key  = KEYS[3]
+
+	local order_key = ARGV[1]
+
+	local current_status = redis.call("HGET", hold_key,order_key)
+
+	if not current_status then 
+	   return redis.error_reply("Late_payment")
+	end
+
+	if current_status == "CONFIRMED" then
+	   return 1
+    end
+
+	local expireAt = redis.call("ZSCORE", zset_key, order_key)
+
+
+
+	local t = redis.call("TIME")
+	local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
+	if not expireAt or tonumber(expireAt) <= nowMs then
+		return redis.error_reply("Late_payment")
+	end
+
+	redis.call("SETEX", idemp_key,86400,"CONFIRMED")
+	redis.call("ZREM", zset_key, order_key)
+	redis.call("HSET", hold_key, order_key, "CONFIRMED")
+
+	return 1
+
+`)
+
+func (s *ReservationService) ConfirmReservationIdempotent(ctx context.Context, orderID, idempKey string) error {
+	// YOUR CODE HERE
+
+	err := ConfirmReservationIdempotentLuaScript.Run(
+		ctx,
+		s.rdb,
+		[]string{HoldsKey, "{event:VIP_TICKETS}:idemp:" + idempKey, ZSetKey},
+		orderID,
+	).Err()
+
+	if err != nil {
+		if strings.Contains(err.Error(), "Late_payment") {
+			return errors.New("Late_payment")
+
+		} else {
+			return err
+		}
+	}
+	return nil
 
 }
 
 // ============================================================================
-// AUTOMATED DAY 3 CHAOS & RACE-CONDITION TEST HARNESS (DO NOT MODIFY)
+// AUTOMATED DAY 4 BENCHMARK & CHAOS TEST HARNESS (DO NOT MODIFY)
 // ============================================================================
 func main() {
 	ctx := context.Background()
-	fmt.Println("\n⏳ Starting Day 3 Cart Hold & Competing Sweeper Chaos Test...")
+	fmt.Println("\n⚡ Starting Day 4 Single-Flight FCFS & Latency Benchmark...")
 
-	// Seed 10 VIP tickets
-	svc, err := NewReservationService(ctx, 10)
+	const (
+		totalTickets = 100
+		totalFans    = 500
+	)
+
+	// --- BENCHMARK A: Multi-Round-Trip ---
+	svcMulti, err := NewReservationService(ctx, totalTickets)
 	if err != nil {
 		log.Fatalf("Failed to init service: %v", err)
 	}
 
-	// 1. Reserve all 10 tickets with a short 400ms hold TTL
-	for i := 1; i <= 10; i++ {
-		orderID := fmt.Sprintf("order_%d", i)
-		idempKey := fmt.Sprintf("idemp_%d", i)
-		if err := svc.ReserveWithHold(ctx, orderID, idempKey, 400*time.Millisecond); err != nil {
-			log.Fatalf("Failed to reserve %s: %v", orderID, err)
-		}
-	}
-
-	stockAfterReserve, _ := svc.rdb.Get(ctx, InventoryKey).Int64()
-	fmt.Printf("[STEP 1: 10 HOLDS CREATED] Remaining Inventory: %d (Expected: 0)\n", stockAfterReserve)
-
-	// 2. Confirm 3 orders (order_1, order_2, order_3) BEFORE they expire
-	for i := 1; i <= 3; i++ {
-		orderID := fmt.Sprintf("order_%d", i)
-		idempKey := fmt.Sprintf("idemp_%d", i)
-		if err := svc.ConfirmReservation(ctx, orderID, idempKey); err != nil {
-			log.Fatalf("Failed to confirm %s: %v", orderID, err)
-		}
-	}
-	fmt.Println("[STEP 2: 3 ORDERS CONFIRMED] order_1, order_2, order_3 paid in time.")
-
-	// 3. Wait 500ms so the remaining 7 holds (order_4..order_10) expire
-	time.Sleep(500 * time.Millisecond)
-
-	// 4. Launch 15 COMPETING sweeper goroutines at the exact same millisecond
-	//    to see if they accidentally double-refund the 7 expired tickets!
-	var totalReclaimed int64
-	var wg sync.WaitGroup
-	for w := 0; w < 15; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			reclaimed, err := svc.SweepExpiredHolds(ctx)
-			if err != nil {
-				log.Printf("Sweeper error: %v", err)
-				return
+	startMulti := time.Now()
+	var wgMulti sync.WaitGroup
+	var multiSold int64
+	for i := 1; i <= totalFans; i++ {
+		wgMulti.Add(1)
+		go func(id int) {
+			defer wgMulti.Done()
+			orderID := fmt.Sprintf("multi_order_%d", id)
+			idempKey := fmt.Sprintf("multi_idemp_%d", id)
+			if _, err := svcMulti.ClaimMultiRoundTrip(ctx, orderID, idempKey, 5*time.Second); err == nil {
+				atomic.AddInt64(&multiSold, 1)
 			}
-			atomic.AddInt64(&totalReclaimed, reclaimed)
-		}()
+		}(i)
+	}
+	wgMulti.Wait()
+	multiDur := time.Since(startMulti)
+	fmt.Printf("[BENCHMARK A: MULTI-ROUND-TRIP]  Sold: %d/%d | Elapsed: %v\n", multiSold, totalTickets, multiDur)
+
+	// --- BENCHMARK B: Single-Flight Lua + Chaos Assertions ---
+	svc, err := NewReservationService(ctx, totalTickets)
+	if err != nil {
+		log.Fatalf("Failed to init service: %v", err)
+	}
+
+	var (
+		mu          sync.Mutex
+		seqs        = make(map[int64]bool)
+		soldCount   int64
+		soldOutCnt  int64
+		dupCount    int64
+		unexpected  int64
+		winnerOrder string
+		winnerIdemp string
+	)
+
+	startSingle := time.Now()
+	var wg sync.WaitGroup
+
+	// 500 unique fans + 50 duplicate panic-clicks for fan #1
+	for i := 1; i <= totalFans; i++ {
+		clicks := 1
+		if i == 1 {
+			clicks = 51
+		}
+		for c := 0; c < clicks; c++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				orderID := fmt.Sprintf("order_%d", id)
+				idempKey := fmt.Sprintf("idemp_%d", id)
+				seq, err := svc.ClaimSingleFlight(ctx, orderID, idempKey, 5*time.Second)
+				//log.Println(seq)
+				if err == nil {
+					atomic.AddInt64(&soldCount, 1)
+					mu.Lock()
+					seqs[seq] = true
+					if winnerOrder == "" {
+						winnerOrder = orderID
+						winnerIdemp = idempKey
+					}
+					mu.Unlock()
+				} else if errors.Is(err, ErrSoldOut) {
+					atomic.AddInt64(&soldOutCnt, 1)
+				} else if errors.Is(err, ErrDuplicateRequest) {
+					atomic.AddInt64(&dupCount, 1)
+				} else {
+					atomic.AddInt64(&unexpected, 1)
+					log.Printf("Unexpected error: %v", err)
+				}
+			}(i)
+		}
 	}
 	wg.Wait()
+	singleDur := time.Since(startSingle)
 
-	finalStock, _ := svc.rdb.Get(ctx, InventoryKey).Int64()
-	fmt.Printf("[STEP 3: 15 COMPETING SWEEPERS] Total Reclaimed: %d (Expected: 7) | Final Redis Inventory: %d (Expected: 7)\n",
-		totalReclaimed, finalStock)
+	// Verify contiguous FCFS sequence 1..100 with zero gaps
+	contiguous := len(seqs) == totalTickets
+	for s := int64(1); s <= totalTickets; s++ {
+		if !seqs[s] {
+			contiguous = false
+			break
+		}
+	}
 
-	// 5. Late Confirmation Test: order_4 tries to confirm AFTER being swept!
-	lateErr := svc.ConfirmReservation(ctx, "order_4", "idemp_4")
-	fmt.Printf("[STEP 4: LATE PAYMENT GUARD] Confirming expired order_4 returned error: %v (Expected: non-nil error)\n", lateErr)
+	fmt.Printf("[BENCHMARK B: SINGLE-FLIGHT LUA] Sold: %d/%d | Elapsed: %v (Speedup: %.2fx)\n",
+		soldCount, totalTickets, singleDur, float64(multiDur)/float64(singleDur))
+	fmt.Printf("[CHAOS CHECK] SoldOut: %d | Duplicates: %d | Unexpected Errors: %d | Contiguous FCFS 1..%d: %v\n",
+		soldOutCnt, dupCount, unexpected, totalTickets, contiguous)
 
-	if stockAfterReserve == 0 && totalReclaimed == 7 && finalStock == 7 && lateErr != nil {
-		fmt.Println("✅ DAY 3 PASSED! Paste your implementation for a brutal Staff Engineer review.")
+	// --- DOUBLE-WEBHOOK IDEMPOTENCY TEST ---
+	firstConfirmErr := svc.ConfirmReservationIdempotent(ctx, winnerOrder, winnerIdemp)
+	secondConfirmErr := svc.ConfirmReservationIdempotent(ctx, winnerOrder, winnerIdemp)
+	idempTTL, _ := svc.rdb.TTL(ctx, "{event:VIP_TICKETS}:idemp:"+winnerIdemp).Result()
+
+	fmt.Printf("[STRIPE DOUBLE-WEBHOOK] 1st Confirm: %v | 2nd Confirm Retry: %v | Idemp TTL: %v\n",
+		firstConfirmErr, secondConfirmErr, idempTTL)
+
+	if soldCount == totalTickets &&
+		unexpected == 0 &&
+		contiguous &&
+		firstConfirmErr == nil &&
+		secondConfirmErr == nil &&
+		idempTTL > 0 {
+		fmt.Println("✅ DAY 4 PASSED! Paste your implementation + benchmark output for your brutal review.")
 	} else {
-		fmt.Println("❌ DAY 3 FAILED! Check for sweeper double-refund race conditions or missing late-confirm guards.")
+		fmt.Println("❌ DAY 4 FAILED! Check FCFS gaps, sentinel error wrapping, double-webhook idempotency, or idempKey TTL.")
 	}
 }

@@ -12,3 +12,7 @@ Notes for reference or thing I found fascinating
 
 3) using same key for multiple entities like (HoldsKey = "{holds}:VIP_TICKETS", zsetKey = "{holds}:zset") will store all the entities in same cluster so it will be 
     easy to implement range queries using scores but it can lead to hot spots(all keys will stored in cluster will lead to over load on a cluster) 
+
+4) every single key passed into KEYS[...] of a Lua script must hash to the same slot. Your reserveHoldLuaScript touches {holds}:VIP_TICKETS, {holds}:zset, inventory:VIP_TICKETS (no tag!), and idemp_1 (no tag!). 
+   Redis Cluster will immediately reject it with why ?
+        so we don't have to block other cluster to provide atomic excution of lua script
