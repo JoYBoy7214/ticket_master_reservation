@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,14 +24,15 @@ const (
 	HoldsKey     = "{event:VIP_TICKETS}:holds"
 	ZSetKey      = "{event:VIP_TICKETS}:zset"
 	SequenceKey  = "{event:VIP_TICKETS}:seq"
+	StreamKey    = "{event:VIP_TICKETS}:orders:stream"
 
+	PaymentGroup        = "payment_workers"
 	RateLimitBucketSize = 3
 	RateLimitRefillRate = 1
 )
 
 type ReservationService struct {
 	rdb *redis.Client
-	mux sync.Mutex
 }
 
 // ============================================================================
@@ -258,76 +260,55 @@ func (s *ReservationService) SweepExpiredHolds(ctx context.Context) (int64, erro
 // Perform idempotency check, inventory decrement, FCFS sequence increment,
 // and hold registration using separate Go -> Redis network calls (no Lua).
 // Return the assigned FCFS sequence number (1-indexed) or an error.
-func (s *ReservationService) ClaimMultiRoundTrip(ctx context.Context, orderID, idempKey string, ttl time.Duration) (int64, error) {
-
-	isExists, err := s.rdb.Exists(ctx, idempKey).Result()
-	if err != nil {
-		return 0, err
-	}
-	if isExists != 0 {
-		return 0, ErrDuplicateRequest
-	}
-
-	Insize, err := s.rdb.Decr(ctx, InventoryKey).Result()
-	if Insize < 0 {
-		s.rdb.Incr(ctx, InventoryKey)
-		return 0, ErrSoldOut
-	}
-	if err != nil {
-		return 0, err
-	}
-
-	seq_no, err := s.rdb.Incr(ctx, SequenceKey).Result()
-	if err != nil {
-		return 0, err
-	}
-
-	err = s.rdb.Set(ctx, idempKey, "HOLD", ttl).Err()
-	if err != nil {
-		return 0, err
-	}
-
-	err = s.rdb.ZAdd(ctx, orderID, redis.Z{
-		Score:  float64(ttl),
-		Member: orderID,
-	}).Err()
-	if err != nil {
-		return 0, err
-	}
-
-	err = s.rdb.HSet(ctx, HoldsKey, orderID, "HOLD").Err()
-	if err != nil {
-		return 0, err
-	}
-
-	return seq_no, nil
-}
+// func (s *ReservationService) ClaimMultiRoundTrip(ctx context.Context, orderID, idempKey string, ttl time.Duration) (int64, error) {
+// 	// YOUR CODE HERE
+// 	return 0, errors.New("TODO 6A not implemented yet")
+// }
 
 // TODO 6B: ClaimSingleFlight
 // Collapse the entire hot path (idempotency + inventory + FCFS sequence + hold)
 // into ONE atomic Redis Lua script (`EVALSHA`).
 // Return the assigned FCFS sequence number (1-indexed) or a proper sentinel error
 // (`ErrDuplicateRequest` or `ErrSoldOut`).
+// func (s *ReservationService) ClaimSingleFlight(ctx context.Context, orderID, idempKey string, ttl time.Duration) (int64, error) {
+// 	// YOUR CODE HERE
+// 	return 0, errors.New("TODO 6B not implemented yet")
+// }
+
+// TODO 6C: ConfirmReservationIdempotent
+// Fix the Day 3 double-webhook bug & permanent idempKey RAM leak!
+// - Valid active hold -> confirm it, remove from ZSET, set 24h TTL on idempKey.
+// - Already confirmed order (Stripe webhook retry) -> return nil (idempotent!).
+// - Missing or expired hold -> return an error.
+// func (s *ReservationService) ConfirmReservationIdempotent(ctx context.Context, orderID, idempKey string) error {
+// 	// YOUR CODE HERE
+// 	return errors.New("TODO 6C not implemented yet")
+// }
+
+// ============================================================================
+// AUTOMATED DAY 4 BENCHMARK & CHAOS TEST HARNESS (DO NOT MODIFY)
+// ============================================================================
+// DAY 4 COMPLETED IMPLEMENTATION (10/10 REFERENCE FOR DAY 5)
+// ============================================================================
 
 var singleFlightLuaScript = redis.NewScript(`
-    local hold_key      = KEYS[1]
+	local hold_key      = KEYS[1]
 	local inventory_key = KEYS[2]
 	local idemp_key     = KEYS[3]
 	local zset_key      = KEYS[4]
-	local seq_key 		= KEYS[5]
+	local seq_key       = KEYS[5]
 
 	local order_id  = ARGV[1]
 	local to_status = ARGV[2]
 	local ttl_ms    = tonumber(ARGV[3])
 
-	local idemp_status = redis.call("GET", idemp_key)
-	if idemp_status then
-		return redis.error_reply("ErrDuplicateRequest : Duplicate request")
+	if redis.call("GET", idemp_key) then
+		return -1 -- Duplicate request
 	end
 
 	local inventory = tonumber(redis.call("GET", inventory_key))
 	if not inventory or inventory <= 0 then
-		return redis.error_reply("ErrSoldOut : Inventory is empty")
+		return -2 -- Sold out
 	end
 	redis.call("DECR", inventory_key)
 
@@ -335,232 +316,408 @@ var singleFlightLuaScript = redis.NewScript(`
 	local now_ms = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
 	local expire_at = now_ms + ttl_ms
 
-	redis.call("SET", idemp_key, "RESERVED")
-	redis.call("PEXPIREAT", idemp_key, expire_at)
-
+	redis.call("SET", idemp_key, "RESERVED", "PXAT", expire_at)
 	redis.call("ZADD", zset_key, expire_at, order_id)
 	redis.call("HSET", hold_key, order_id, to_status)
 
-	local seq_no=redis.call("INCR",seq_key)
-
-	return seq_no	
+	return redis.call("INCR", seq_key)
 `)
 
 func (s *ReservationService) ClaimSingleFlight(ctx context.Context, orderID, idempKey string, ttl time.Duration) (int64, error) {
-	// YOUR CODE HERE
-	raw_seq_no, err := singleFlightLuaScript.Run(
+	res, err := singleFlightLuaScript.Run(
 		ctx,
 		s.rdb,
 		[]string{HoldsKey, InventoryKey, "{event:VIP_TICKETS}:idemp:" + idempKey, ZSetKey, SequenceKey},
 		orderID,
 		"HOLD",
 		ttl.Milliseconds(),
-	).Result()
-
+	).Int64()
 	if err != nil {
-		if strings.Contains(err.Error(), "ErrDuplicateRequest") {
-			return 0, ErrDuplicateRequest
-
-		} else if strings.Contains(err.Error(), "ErrSoldOut") {
-			return 0, ErrSoldOut
-		} else {
-			return 0, err
-		}
+		return 0, err
 	}
-
-	seq_no, _ := raw_seq_no.(int64)
-	//log.Println(seq_no)
-	return seq_no, nil
+	switch res {
+	case -1:
+		return 0, ErrDuplicateRequest
+	case -2:
+		return 0, ErrSoldOut
+	default:
+		return res, nil
+	}
 }
 
-// TODO 6C: ConfirmReservationIdempotent
-// Fix the Day 3 double-webhook bug & permanent idempKey RAM leak!
-// - Valid active hold -> confirm it, remove from ZSET, set 24h TTL on idempKey.
-// - Already confirmed order (Stripe webhook retry) -> return nil (idempotent!).
-// - Missing or expired hold -> return an error.
-
-var ConfirmReservationIdempotentLuaScript = redis.NewScript(`
-   
-    local hold_key  = KEYS[1]
+var confirmIdempotentLuaScript = redis.NewScript(`
+	local hold_key  = KEYS[1]
 	local idemp_key = KEYS[2]
 	local zset_key  = KEYS[3]
+	local order_id  = ARGV[1]
 
-	local order_key = ARGV[1]
-
-	local current_status = redis.call("HGET", hold_key,order_key)
-
-	if not current_status then 
-	   return redis.error_reply("Late_payment")
+	local current_status = redis.call("HGET", hold_key, order_id)
+	if not current_status then
+		return 0 -- Missing / already swept
 	end
-
 	if current_status == "CONFIRMED" then
-	   return 1
-    end
-
-	local expireAt = redis.call("ZSCORE", zset_key, order_key)
-
-
-
-	local t = redis.call("TIME")
-	local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-
-	if not expireAt or tonumber(expireAt) <= nowMs then
-		return redis.error_reply("Late_payment")
+		return 1 -- Idempotent Stripe retry
 	end
 
-	redis.call("SETEX", idemp_key,86400,"CONFIRMED")
-	redis.call("ZREM", zset_key, order_key)
-	redis.call("HSET", hold_key, order_key, "CONFIRMED")
+	local expire_at = redis.call("ZSCORE", zset_key, order_id)
+	local t = redis.call("TIME")
+	local now_ms = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
 
+	if not expire_at or tonumber(expire_at) <= now_ms then
+		return 0 -- Expired before sweeper ran
+	end
+
+	redis.call("SET", idemp_key, "CONFIRMED", "EX", 86400)
+	redis.call("ZREM", zset_key, order_id)
+	redis.call("HSET", hold_key, order_id, "CONFIRMED")
 	return 1
-
 `)
 
 func (s *ReservationService) ConfirmReservationIdempotent(ctx context.Context, orderID, idempKey string) error {
-	// YOUR CODE HERE
-
-	err := ConfirmReservationIdempotentLuaScript.Run(
+	ok, err := confirmIdempotentLuaScript.Run(
 		ctx,
 		s.rdb,
 		[]string{HoldsKey, "{event:VIP_TICKETS}:idemp:" + idempKey, ZSetKey},
 		orderID,
-	).Err()
-
+	).Int64()
 	if err != nil {
-		if strings.Contains(err.Error(), "Late_payment") {
-			return errors.New("Late_payment")
-
-		} else {
-			return err
-		}
+		return err
+	}
+	if ok == 0 {
+		return errors.New("late payment: hold expired or missing")
 	}
 	return nil
-
 }
 
 // ============================================================================
-// AUTOMATED DAY 4 BENCHMARK & CHAOS TEST HARNESS (DO NOT MODIFY)
+// DAY 5 INTERVIEW PROMPT: REAL REDIS STREAMS, CONSUMER GROUPS & THE PEL
+// ============================================================================
+// Business Scenario:
+// Now that our hot-path reservation is atomic, we need to asynchronously hand
+// off every winning reservation to a fleet of background payment workers
+// (calling Stripe) without introducing a dual-write bug!
+//
+// Constraints & Edge Cases You Must Handle:
+// 1. Zero Dual-Write Gap: Claiming a ticket and publishing the payment event to
+//    `StreamKey` must happen atomically. If a request is sold out or duplicate,
+//    NOTHING may be written to the stream.
+// 2. Idempotent Startup: Multiple Go pods will boot simultaneously and attempt
+//    to initialize the `PaymentGroup` consumer group on `StreamKey` (even if
+//    the stream doesn't exist yet). Calling `InitPaymentConsumerGroup` twice
+//    must NOT fail.
+// 3. Load-Balanced Delivery: 3 concurrent workers in `PaymentGroup` will pull
+//    from `StreamKey`. Each winning order must be delivered to ONE worker.
+// 4. Crash-Safe Acknowledgment (PEL): Each worker invokes `processFn(orderID, seq)`.
+//    - If `processFn` returns nil, acknowledge the message so it leaves the PEL.
+//    - If `processFn` returns an error (simulating a Stripe timeout or pod crash),
+//      do NOT acknowledge it—the message must remain safely in Redis's Pending
+//      Entries List (PEL) for recovery on Day 6!
+// 5. Graceful Shutdown: `RunPaymentWorker` must exit cleanly when `ctx` is
+//    canceled without hanging forever on a blocking Redis read.
+// ============================================================================
+
+// TODO 7A: InitPaymentConsumerGroup
+// Ensure `StreamKey` and `PaymentGroup` exist and are ready to consume from
+// the beginning of the stream. Must be safe to call multiple times.
+func (s *ReservationService) InitPaymentConsumerGroup(ctx context.Context) error {
+	// YOUR CODE HERE
+	err := s.rdb.XGroupCreateMkStream(ctx, StreamKey, PaymentGroup, "0").Err()
+	if err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {
+		// BUSYGROUP just means the group already exists—safe to ignore on restart
+		return err
+	}
+	return nil
+}
+
+// TODO 7B: ClaimAndEnqueue
+// Atomically claim a ticket (same guarantees as ClaimSingleFlight) AND append
+// the order event (`order_id`, `seq`) to `StreamKey` in ONE Redis round-trip.
+// Return the 1-indexed FCFS sequence number or sentinel error.
+
+var confirmAndEnqueLuaScript = redis.NewScript(`
+	local hold_key      = KEYS[1]
+	local inventory_key = KEYS[2]
+	local idemp_key     = KEYS[3]
+	local zset_key      = KEYS[4]
+	local seq_key       = KEYS[5]
+	local stream_key    = KEYS[6]
+
+	local order_id  = ARGV[1]
+	local to_status = ARGV[2]
+	local ttl_ms    = tonumber(ARGV[3])
+
+	if redis.call("GET", idemp_key) then
+		return -1 -- Duplicate request
+	end
+
+	local inventory = tonumber(redis.call("GET", inventory_key))
+	if not inventory or inventory <= 0 then
+		return -2 -- Sold out
+	end
+	redis.call("DECR", inventory_key)
+
+	local t = redis.call("TIME")
+	local now_ms = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
+	local expire_at = now_ms + ttl_ms
+
+	redis.call("SET", idemp_key, "RESERVED", "PXAT", expire_at)
+	redis.call("ZADD", zset_key, expire_at, order_id)
+	redis.call("HSET", hold_key, order_id, to_status)
+
+	local seq = redis.call("INCR", seq_key)
+
+	redis.call("XADD",stream_key,"MAXLEN", "~", "1000", "*","order_id",order_id,"seq",seq)	--keeping maxlen 1000 since the current background sweeper is not taking care of stream_key for now
+
+	return seq
+`)
+
+func (s *ReservationService) ClaimAndEnqueue(ctx context.Context, orderID, idempKey string, ttl time.Duration) (int64, error) {
+	// YOUR CODE HERE
+	res, err := confirmAndEnqueLuaScript.Run(
+		ctx,
+		s.rdb,
+		[]string{HoldsKey, InventoryKey, "{event:VIP_TICKETS}:idemp:" + idempKey, ZSetKey, SequenceKey, StreamKey},
+		orderID,
+		"HOLD",
+		ttl.Milliseconds(),
+	).Int64()
+	if err != nil {
+		return 0, err
+	}
+	switch res {
+	case -1:
+		return 0, ErrDuplicateRequest
+	case -2:
+		return 0, ErrSoldOut
+	default:
+		return res, nil
+	}
+}
+
+// TODO 7C: RunPaymentWorker
+// Continuously read new messages from `StreamKey` as `consumerName` inside
+// `PaymentGroup`, invoke `processFn(orderID, seq)`, and acknowledge ONLY on
+// success. Exit cleanly (return nil) when `ctx` is canceled.
+func (s *ReservationService) RunPaymentWorker(
+	ctx context.Context,
+	consumerName string,
+	processFn func(orderID string, seq int64) error,
+) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		streams, err := s.rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+			Group:    PaymentGroup,
+			Consumer: consumerName,
+			Streams:  []string{StreamKey, ">"},
+			Count:    10,
+			Block:    5 * time.Second,
+		}).Result()
+
+		switch {
+		case errors.Is(err, redis.Nil):
+			continue
+
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			return err
+
+		case err != nil:
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(1 * time.Second):
+				continue
+			}
+		}
+
+		var wg sync.WaitGroup
+
+		for _, stream := range streams {
+			for _, msg := range stream.Messages {
+				wg.Add(1)
+				go func(m redis.XMessage) {
+					defer wg.Done()
+					s.handlePaymentMessage(ctx, m, processFn)
+				}(msg)
+			}
+		}
+
+		// Wait for the current batch to finish before pulling the next one
+		// (also ensures graceful shutdown waits for in-flight goroutines)
+		wg.Wait()
+	}
+}
+
+func (s *ReservationService) handlePaymentMessage(
+	ctx context.Context,
+	msg redis.XMessage,
+	processFn func(orderID string, seq int64) error,
+) {
+	ack := func() {
+		// Use a fresh short-lived context so a successfully processed message
+		// is still acknowledged even if the parent ctx was just canceled.
+		ackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if err := s.rdb.XAck(ackCtx, StreamKey, PaymentGroup, msg.ID).Err(); err != nil {
+			log.Printf("Failed to XAck %s: %v", msg.ID, err)
+		}
+	}
+
+	orderID, ok := msg.Values["order_id"].(string)
+	if !ok || orderID == "" {
+		log.Printf("Invalid or missing order_id in msg %s (acking to drop poison pill)", msg.ID)
+		ack()
+		return
+	}
+
+	seqStr, ok := msg.Values["seq"].(string)
+	if !ok {
+		log.Printf("Invalid or missing seq in msg %s (acking to drop poison pill)", msg.ID)
+		ack()
+		return
+	}
+
+	seq, err := strconv.ParseInt(seqStr, 10, 64)
+	if err != nil {
+		log.Printf("Failed to parse seq %q in msg %s: %v (acking to drop poison pill)", seqStr, msg.ID, err)
+		ack()
+		return
+	}
+
+	if err := processFn(orderID, seq); err != nil {
+		log.Printf("Failed to process order %s (msg %s): %v (leaving unacked)", orderID, msg.ID, err)
+		return
+	}
+
+	ack()
+}
+
+// ============================================================================
+// AUTOMATED DAY 5 REDIS STREAMS & PEL TEST HARNESS (DO NOT MODIFY)
 // ============================================================================
 func main() {
 	ctx := context.Background()
-	fmt.Println("\n⚡ Starting Day 4 Single-Flight FCFS & Latency Benchmark...")
+	fmt.Println("\n🌊 Starting Day 5 Redis Streams, Consumer Group & PEL Test...")
 
 	const (
-		totalTickets = 100
-		totalFans    = 500
+		totalTickets = 50
+		totalFans    = 200
 	)
 
-	// --- BENCHMARK A: Multi-Round-Trip ---
-	svcMulti, err := NewReservationService(ctx, totalTickets)
-	if err != nil {
-		log.Fatalf("Failed to init service: %v", err)
-	}
-
-	startMulti := time.Now()
-	var wgMulti sync.WaitGroup
-	var multiSold int64
-	for i := 1; i <= totalFans; i++ {
-		wgMulti.Add(1)
-		go func(id int) {
-			defer wgMulti.Done()
-			orderID := fmt.Sprintf("multi_order_%d", id)
-			idempKey := fmt.Sprintf("multi_idemp_%d", id)
-			if _, err := svcMulti.ClaimMultiRoundTrip(ctx, orderID, idempKey, 5*time.Second); err == nil {
-				atomic.AddInt64(&multiSold, 1)
-			}
-		}(i)
-	}
-	wgMulti.Wait()
-	multiDur := time.Since(startMulti)
-	fmt.Printf("[BENCHMARK A: MULTI-ROUND-TRIP]  Sold: %d/%d | Elapsed: %v\n", multiSold, totalTickets, multiDur)
-
-	// --- BENCHMARK B: Single-Flight Lua + Chaos Assertions ---
 	svc, err := NewReservationService(ctx, totalTickets)
 	if err != nil {
 		log.Fatalf("Failed to init service: %v", err)
 	}
 
-	var (
-		mu          sync.Mutex
-		seqs        = make(map[int64]bool)
-		soldCount   int64
-		soldOutCnt  int64
-		dupCount    int64
-		unexpected  int64
-		winnerOrder string
-		winnerIdemp string
-	)
+	// 1. Idempotent Consumer Group Initialization (called twice on purpose!)
+	if err := svc.InitPaymentConsumerGroup(ctx); err != nil {
+		log.Fatalf("InitPaymentConsumerGroup (1st call) failed: %v", err)
+	}
+	if err := svc.InitPaymentConsumerGroup(ctx); err != nil {
+		log.Fatalf("InitPaymentConsumerGroup (2nd call - must be idempotent!) failed: %v", err)
+	}
+	fmt.Println("[STEP 1: CONSUMER GROUP] Initialized idempotently (2/2 calls succeeded).")
 
-	startSingle := time.Now()
+	// 2. Concurrent Stampede -> Atomic Claim + Stream Enqueue
 	var wg sync.WaitGroup
-
-	// 500 unique fans + 50 duplicate panic-clicks for fan #1
+	var soldCount, soldOutCount, unexpected int64
 	for i := 1; i <= totalFans; i++ {
-		clicks := 1
-		if i == 1 {
-			clicks = 51
-		}
-		for c := 0; c < clicks; c++ {
-			wg.Add(1)
-			go func(id int) {
-				defer wg.Done()
-				orderID := fmt.Sprintf("order_%d", id)
-				idempKey := fmt.Sprintf("idemp_%d", id)
-				seq, err := svc.ClaimSingleFlight(ctx, orderID, idempKey, 5*time.Second)
-				//log.Println(seq)
-				if err == nil {
-					atomic.AddInt64(&soldCount, 1)
-					mu.Lock()
-					seqs[seq] = true
-					if winnerOrder == "" {
-						winnerOrder = orderID
-						winnerIdemp = idempKey
-					}
-					mu.Unlock()
-				} else if errors.Is(err, ErrSoldOut) {
-					atomic.AddInt64(&soldOutCnt, 1)
-				} else if errors.Is(err, ErrDuplicateRequest) {
-					atomic.AddInt64(&dupCount, 1)
-				} else {
-					atomic.AddInt64(&unexpected, 1)
-					log.Printf("Unexpected error: %v", err)
-				}
-			}(i)
-		}
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			orderID := fmt.Sprintf("order_%d", id)
+			idempKey := fmt.Sprintf("idemp_%d", id)
+			if _, err := svc.ClaimAndEnqueue(ctx, orderID, idempKey, 10*time.Second); err == nil {
+				atomic.AddInt64(&soldCount, 1)
+			} else if errors.Is(err, ErrSoldOut) {
+				atomic.AddInt64(&soldOutCount, 1)
+			} else {
+				atomic.AddInt64(&unexpected, 1)
+				log.Printf("Unexpected error: %v", err)
+			}
+		}(i)
 	}
 	wg.Wait()
-	singleDur := time.Since(startSingle)
 
-	// Verify contiguous FCFS sequence 1..100 with zero gaps
-	contiguous := len(seqs) == totalTickets
-	for s := int64(1); s <= totalTickets; s++ {
-		if !seqs[s] {
-			contiguous = false
-			break
-		}
+	streamLen, _ := svc.rdb.XLen(ctx, StreamKey).Result()
+	fmt.Printf("[STEP 2: ATOMIC CLAIM+ENQUEUE] Sold: %d/%d | SoldOut: %d | Stream XLen: %d (Expected: %d)\n",
+		soldCount, totalTickets, soldOutCount, streamLen, totalTickets)
+
+	// 3. Spin up 3 concurrent payment workers; intentionally fail 1st message to test PEL!
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	var (
+		workerWg       sync.WaitGroup
+		mu             sync.Mutex
+		processed      = make(map[string]int64)
+		crashedOnce    int32
+		crashedOrderID string
+		workerCounts   = make(map[string]int)
+	)
+
+	for w := 1; w <= 3; w++ {
+		workerName := fmt.Sprintf("worker-%d", w)
+		workerWg.Add(1)
+		go func(name string) {
+			defer workerWg.Done()
+			err := svc.RunPaymentWorker(workerCtx, name, func(orderID string, seq int64) error {
+				// Simulate a single worker crash / Stripe failure on the very first message
+				if atomic.CompareAndSwapInt32(&crashedOnce, 0, 1) {
+					mu.Lock()
+					crashedOrderID = orderID
+					mu.Unlock()
+					return errors.New("simulated Stripe timeout / worker crash")
+				}
+				time.Sleep(5 * time.Millisecond) // Simulate payment processing
+				mu.Lock()
+				processed[orderID] = seq
+				workerCounts[name]++
+				mu.Unlock()
+				return nil
+			})
+			if err != nil {
+				log.Printf("Worker %s exited with error: %v", name, err)
+			}
+		}(workerName)
 	}
 
-	fmt.Printf("[BENCHMARK B: SINGLE-FLIGHT LUA] Sold: %d/%d | Elapsed: %v (Speedup: %.2fx)\n",
-		soldCount, totalTickets, singleDur, float64(multiDur)/float64(singleDur))
-	fmt.Printf("[CHAOS CHECK] SoldOut: %d | Duplicates: %d | Unexpected Errors: %d | Contiguous FCFS 1..%d: %v\n",
-		soldOutCnt, dupCount, unexpected, totalTickets, contiguous)
+	// Wait up to 5 seconds for the 49 healthy messages to finish processing
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		done := len(processed) == totalTickets-1
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 
-	// --- DOUBLE-WEBHOOK IDEMPOTENCY TEST ---
-	firstConfirmErr := svc.ConfirmReservationIdempotent(ctx, winnerOrder, winnerIdemp)
-	secondConfirmErr := svc.ConfirmReservationIdempotent(ctx, winnerOrder, winnerIdemp)
-	idempTTL, _ := svc.rdb.TTL(ctx, "{event:VIP_TICKETS}:idemp:"+winnerIdemp).Result()
+	cancelWorkers()
+	workerWg.Wait()
 
-	fmt.Printf("[STRIPE DOUBLE-WEBHOOK] 1st Confirm: %v | 2nd Confirm Retry: %v | Idemp TTL: %v\n",
-		firstConfirmErr, secondConfirmErr, idempTTL)
+	// 4. Audit Redis PEL (Pending Entries List)
+	pending, err := svc.rdb.XPending(ctx, StreamKey, PaymentGroup).Result()
+	if err != nil {
+		log.Fatalf("XPending check failed: %v", err)
+	}
+
+	fmt.Printf("[STEP 3: 3 CONCURRENT WORKERS] Processed & ACKed: %d/%d | Distribution: %v\n",
+		len(processed), totalTickets-1, workerCounts)
+	fmt.Printf("[STEP 4: CRASH-SAFE PEL] Un-ACKed Order: %s | Redis XPENDING Count: %d (Expected: 1)\n",
+		crashedOrderID, pending.Count)
 
 	if soldCount == totalTickets &&
 		unexpected == 0 &&
-		contiguous &&
-		firstConfirmErr == nil &&
-		secondConfirmErr == nil &&
-		idempTTL > 0 {
-		fmt.Println("✅ DAY 4 PASSED! Paste your implementation + benchmark output for your brutal review.")
+		streamLen == totalTickets &&
+		len(processed) == totalTickets-1 &&
+		pending.Count == 1 {
+		fmt.Println("✅ DAY 5 PASSED! Paste your implementation for a brutal Staff Engineer review.")
 	} else {
-		fmt.Println("❌ DAY 4 FAILED! Check FCFS gaps, sentinel error wrapping, double-webhook idempotency, or idempKey TTL.")
+		fmt.Println("❌ DAY 5 FAILED! Check stream atomicity, consumer group setup, XACK logic, or graceful shutdown.")
 	}
 }
