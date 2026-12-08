@@ -25,6 +25,7 @@ const (
 	ZSetKey      = "{event:VIP_TICKETS}:zset"
 	SequenceKey  = "{event:VIP_TICKETS}:seq"
 	StreamKey    = "{event:VIP_TICKETS}:orders:stream"
+	DLQStreamKey = "{event:VIP_TICKETS}:orders:dlq"
 
 	PaymentGroup        = "payment_workers"
 	RateLimitBucketSize = 3
@@ -232,63 +233,7 @@ func (s *ReservationService) SweepExpiredHolds(ctx context.Context) (int64, erro
 }
 
 // ============================================================================
-// DAY 4 INTERVIEW PROMPT: SINGLE-FLIGHT HOT PATH, STRICT FCFS & BENCHMARKING
-// ============================================================================
-// Business Scenario:
-// Our flash sale now requires strict First-Come, First-Served (FCFS) ranking:
-// every successful reservation must receive a unique, contiguous sequence
-// number (1, 2, 3, ..., N) with ZERO gaps, even when 500 fans click "Buy"
-// simultaneously, some users panic double-click, and some requests hit sold-out.
-//
-// Constraints & Edge Cases You Must Handle:
-// 1. Cluster Safety: All keys touched in your hot-path transaction must live
-//    in the same Redis Cluster hash slot.
-// 2. Sentinel Errors: Callers must be able to check `errors.Is(err, ErrSoldOut)`
-//    and `errors.Is(err, ErrDuplicateRequest)`.
-// 3. No Sequence Gaps: If a request is rejected (duplicate or sold out), the
-//    FCFS sequence counter MUST NOT be incremented.
-// 4. Idempotent Confirm: Stripe webhooks will retry `ConfirmReservation`
-//    multiple times for the same already-confirmed order. Retries must succeed
-//    without error and without leaking memory in Redis.
-// 5. Prove the Speedup: Implement BOTH a multi-round-trip version
-//    (`ClaimMultiRoundTrip`) and your single-flight Lua version
-//    (`ClaimSingleFlight`) so the harness can benchmark the real TCP latency
-//    difference against your local Redis container.
-// ============================================================================
-
-// TODO 6A: ClaimMultiRoundTrip
-// Perform idempotency check, inventory decrement, FCFS sequence increment,
-// and hold registration using separate Go -> Redis network calls (no Lua).
-// Return the assigned FCFS sequence number (1-indexed) or an error.
-// func (s *ReservationService) ClaimMultiRoundTrip(ctx context.Context, orderID, idempKey string, ttl time.Duration) (int64, error) {
-// 	// YOUR CODE HERE
-// 	return 0, errors.New("TODO 6A not implemented yet")
-// }
-
-// TODO 6B: ClaimSingleFlight
-// Collapse the entire hot path (idempotency + inventory + FCFS sequence + hold)
-// into ONE atomic Redis Lua script (`EVALSHA`).
-// Return the assigned FCFS sequence number (1-indexed) or a proper sentinel error
-// (`ErrDuplicateRequest` or `ErrSoldOut`).
-// func (s *ReservationService) ClaimSingleFlight(ctx context.Context, orderID, idempKey string, ttl time.Duration) (int64, error) {
-// 	// YOUR CODE HERE
-// 	return 0, errors.New("TODO 6B not implemented yet")
-// }
-
-// TODO 6C: ConfirmReservationIdempotent
-// Fix the Day 3 double-webhook bug & permanent idempKey RAM leak!
-// - Valid active hold -> confirm it, remove from ZSET, set 24h TTL on idempKey.
-// - Already confirmed order (Stripe webhook retry) -> return nil (idempotent!).
-// - Missing or expired hold -> return an error.
-// func (s *ReservationService) ConfirmReservationIdempotent(ctx context.Context, orderID, idempKey string) error {
-// 	// YOUR CODE HERE
-// 	return errors.New("TODO 6C not implemented yet")
-// }
-
-// ============================================================================
-// AUTOMATED DAY 4 BENCHMARK & CHAOS TEST HARNESS (DO NOT MODIFY)
-// ============================================================================
-// DAY 4 COMPLETED IMPLEMENTATION (10/10 REFERENCE FOR DAY 5)
+// DAY 4 COMPLETED IMPLEMENTATION
 // ============================================================================
 
 var singleFlightLuaScript = redis.NewScript(`
@@ -390,51 +335,18 @@ func (s *ReservationService) ConfirmReservationIdempotent(ctx context.Context, o
 }
 
 // ============================================================================
-// DAY 5 INTERVIEW PROMPT: REAL REDIS STREAMS, CONSUMER GROUPS & THE PEL
-// ============================================================================
-// Business Scenario:
-// Now that our hot-path reservation is atomic, we need to asynchronously hand
-// off every winning reservation to a fleet of background payment workers
-// (calling Stripe) without introducing a dual-write bug!
-//
-// Constraints & Edge Cases You Must Handle:
-// 1. Zero Dual-Write Gap: Claiming a ticket and publishing the payment event to
-//    `StreamKey` must happen atomically. If a request is sold out or duplicate,
-//    NOTHING may be written to the stream.
-// 2. Idempotent Startup: Multiple Go pods will boot simultaneously and attempt
-//    to initialize the `PaymentGroup` consumer group on `StreamKey` (even if
-//    the stream doesn't exist yet). Calling `InitPaymentConsumerGroup` twice
-//    must NOT fail.
-// 3. Load-Balanced Delivery: 3 concurrent workers in `PaymentGroup` will pull
-//    from `StreamKey`. Each winning order must be delivered to ONE worker.
-// 4. Crash-Safe Acknowledgment (PEL): Each worker invokes `processFn(orderID, seq)`.
-//    - If `processFn` returns nil, acknowledge the message so it leaves the PEL.
-//    - If `processFn` returns an error (simulating a Stripe timeout or pod crash),
-//      do NOT acknowledge it—the message must remain safely in Redis's Pending
-//      Entries List (PEL) for recovery on Day 6!
-// 5. Graceful Shutdown: `RunPaymentWorker` must exit cleanly when `ctx` is
-//    canceled without hanging forever on a blocking Redis read.
+// DAY 5 COMPLETED IMPLEMENTATION: REDIS STREAMS, CONSUMER GROUPS & THE PEL
 // ============================================================================
 
-// TODO 7A: InitPaymentConsumerGroup
-// Ensure `StreamKey` and `PaymentGroup` exist and are ready to consume from
-// the beginning of the stream. Must be safe to call multiple times.
 func (s *ReservationService) InitPaymentConsumerGroup(ctx context.Context) error {
-	// YOUR CODE HERE
 	err := s.rdb.XGroupCreateMkStream(ctx, StreamKey, PaymentGroup, "0").Err()
 	if err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {
-		// BUSYGROUP just means the group already exists—safe to ignore on restart
 		return err
 	}
 	return nil
 }
 
-// TODO 7B: ClaimAndEnqueue
-// Atomically claim a ticket (same guarantees as ClaimSingleFlight) AND append
-// the order event (`order_id`, `seq`) to `StreamKey` in ONE Redis round-trip.
-// Return the 1-indexed FCFS sequence number or sentinel error.
-
-var confirmAndEnqueLuaScript = redis.NewScript(`
+var claimAndEnqueueLuaScript = redis.NewScript(`
 	local hold_key      = KEYS[1]
 	local inventory_key = KEYS[2]
 	local idemp_key     = KEYS[3]
@@ -465,15 +377,13 @@ var confirmAndEnqueLuaScript = redis.NewScript(`
 	redis.call("HSET", hold_key, order_id, to_status)
 
 	local seq = redis.call("INCR", seq_key)
-
-	redis.call("XADD",stream_key,"MAXLEN", "~", "1000", "*","order_id",order_id,"seq",seq)	--keeping maxlen 1000 since the current background sweeper is not taking care of stream_key for now
+	redis.call("XADD", stream_key, "*", "order_id", order_id, "seq", seq)
 
 	return seq
 `)
 
 func (s *ReservationService) ClaimAndEnqueue(ctx context.Context, orderID, idempKey string, ttl time.Duration) (int64, error) {
-	// YOUR CODE HERE
-	res, err := confirmAndEnqueLuaScript.Run(
+	res, err := claimAndEnqueueLuaScript.Run(
 		ctx,
 		s.rdb,
 		[]string{HoldsKey, InventoryKey, "{event:VIP_TICKETS}:idemp:" + idempKey, ZSetKey, SequenceKey, StreamKey},
@@ -494,10 +404,6 @@ func (s *ReservationService) ClaimAndEnqueue(ctx context.Context, orderID, idemp
 	}
 }
 
-// TODO 7C: RunPaymentWorker
-// Continuously read new messages from `StreamKey` as `consumerName` inside
-// `PaymentGroup`, invoke `processFn(orderID, seq)`, and acknowledge ONLY on
-// success. Exit cleanly (return nil) when `ctx` is canceled.
 func (s *ReservationService) RunPaymentWorker(
 	ctx context.Context,
 	consumerName string,
@@ -506,7 +412,7 @@ func (s *ReservationService) RunPaymentWorker(
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil
 		default:
 		}
 
@@ -515,54 +421,44 @@ func (s *ReservationService) RunPaymentWorker(
 			Consumer: consumerName,
 			Streams:  []string{StreamKey, ">"},
 			Count:    10,
-			Block:    5 * time.Second,
+			Block:    500 * time.Millisecond,
 		}).Result()
 
 		switch {
 		case errors.Is(err, redis.Nil):
 			continue
-
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-			return err
-
+			return nil
 		case err != nil:
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(1 * time.Second):
+				return nil
+			case <-time.After(200 * time.Millisecond):
 				continue
 			}
 		}
 
 		var wg sync.WaitGroup
-
 		for _, stream := range streams {
 			for _, msg := range stream.Messages {
 				wg.Add(1)
 				go func(m redis.XMessage) {
 					defer wg.Done()
-					s.handlePaymentMessage(ctx, m, processFn)
+					s.handlePaymentMessage(m, processFn)
 				}(msg)
 			}
 		}
-
-		// Wait for the current batch to finish before pulling the next one
-		// (also ensures graceful shutdown waits for in-flight goroutines)
 		wg.Wait()
 	}
 }
 
 func (s *ReservationService) handlePaymentMessage(
-	ctx context.Context,
 	msg redis.XMessage,
 	processFn func(orderID string, seq int64) error,
 ) {
 	ack := func() {
-		// Use a fresh short-lived context so a successfully processed message
-		// is still acknowledged even if the parent ctx was just canceled.
 		ackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-
 		if err := s.rdb.XAck(ackCtx, StreamKey, PaymentGroup, msg.ID).Err(); err != nil {
 			log.Printf("Failed to XAck %s: %v", msg.ID, err)
 		}
@@ -570,154 +466,289 @@ func (s *ReservationService) handlePaymentMessage(
 
 	orderID, ok := msg.Values["order_id"].(string)
 	if !ok || orderID == "" {
-		log.Printf("Invalid or missing order_id in msg %s (acking to drop poison pill)", msg.ID)
-		ack()
 		return
 	}
-
 	seqStr, ok := msg.Values["seq"].(string)
 	if !ok {
-		log.Printf("Invalid or missing seq in msg %s (acking to drop poison pill)", msg.ID)
-		ack()
 		return
 	}
-
 	seq, err := strconv.ParseInt(seqStr, 10, 64)
 	if err != nil {
-		log.Printf("Failed to parse seq %q in msg %s: %v (acking to drop poison pill)", seqStr, msg.ID, err)
-		ack()
 		return
 	}
 
 	if err := processFn(orderID, seq); err != nil {
-		log.Printf("Failed to process order %s (msg %s): %v (leaving unacked)", orderID, msg.ID, err)
 		return
 	}
-
 	ack()
 }
 
 // ============================================================================
-// AUTOMATED DAY 5 REDIS STREAMS & PEL TEST HARNESS (DO NOT MODIFY)
+// DAY 6 INTERVIEW PROMPT: CRASH RECOVERY (XAUTOCLAIM) & DEAD LETTER QUEUES
+// ============================================================================
+// Business Scenario:
+// On Day 5, `worker-1` crashed while processing an order and left it stranded
+// in Redis's Pending Entries List (PEL). Meanwhile, another order has a
+// corrupted payload or permanently failing card ("Poison Pill") that causes
+// every worker that touches it to fail.
+//
+// Constraints & Edge Cases You Must Handle:
+// 1. Rescue Stranded Orders: Any pending message idle for at least `minIdle`
+//    must be atomically claimed by `consumerName` and re-processed via
+//    `processFn(orderID, seq)`.
+// 2. Poison Pill Protection (DLQ): Redis Streams has no built-in max-retry
+//    limit. If a message's delivery count exceeds `maxRetries` (or if it is
+//    unparseable), do NOT keep retrying it forever and do NOT silently drop it!
+//    Publish the failed order details to `DLQStreamKey` AND acknowledge it out
+//    of `PaymentGroup` so the main PEL drains to 0.
+// 3. No Data Loss on DLQ Handoff: Think carefully about the order of
+//    operations between publishing to `DLQStreamKey` and calling `XAck` on
+//    `StreamKey`! What if the pod crashes between those two calls?
+// 4. Accurate Accounting: Return `(recovered, dlqMoved, err)` for this single
+//    sweep pass:
+//    - `recovered`: number of stranded messages successfully processed & ACKed.
+//    - `dlqMoved`:  number of poison pills moved to `DLQStreamKey` & ACKed.
+// ============================================================================
+
+// TODO 8: RecoverStuckPayments
+// Perform one recovery pass over stuck PEL messages in `StreamKey` / `PaymentGroup`
+// that have been idle for >= `minIdle`.
+func (s *ReservationService) RecoverStuckPayments(
+	ctx context.Context,
+	consumerName string,
+	minIdle time.Duration,
+	maxRetries int64,
+	processFn func(orderID string, seq int64) error,
+) (recovered int64, dlqMoved int64, err error) {
+	// YOUR CODE HERE
+
+	start := "0-0"
+
+	for {
+		select {
+		case <-ctx.Done():
+			return 0, 0, nil
+		default:
+		}
+
+		messages, nextStart, err := s.rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+			Stream:   StreamKey,
+			Group:    PaymentGroup,
+			MinIdle:  minIdle,
+			Consumer: consumerName,
+			Count:    100,
+			Start:    start,
+		}).Result()
+
+		if err != nil {
+			return 0, 0, err
+		}
+		var wg sync.WaitGroup
+		for _, msg := range messages {
+			wg.Add(1)
+			go func(msg redis.XMessage, recovered *int64, dlqMoved *int64) {
+				defer wg.Done()
+				actx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+
+				//should have covered both(XPendingExt,XAdd) in a lua script
+
+				pending, err := s.rdb.XPendingExt(actx, &redis.XPendingExtArgs{
+					Stream: StreamKey,
+					Group:  PaymentGroup,
+					Start:  msg.ID,
+					End:    msg.ID,
+					Count:  1,
+				}).Result()
+
+				if err != nil {
+					return
+				}
+				if len(pending) == 0 {
+					return
+				}
+				deliveryCount := pending[0].RetryCount
+
+				if deliveryCount >= maxRetries {
+					_, err = s.rdb.XAdd(actx, &redis.XAddArgs{
+						Stream:         DLQStreamKey,
+						ID:             "*",
+						MaxLen:         10000,
+						Approx:         true,
+						Values:         msg.Values,
+						ProducerID:     "DeadLetterWorker",
+						IdempotentAuto: true,
+					}).Result()
+
+					if err != nil {
+
+					}
+
+					if err := s.rdb.XAck(actx, StreamKey, PaymentGroup, msg.ID).Err(); err != nil {
+						log.Printf("Failed to XAck %s: %v", msg.ID, err)
+						return
+					}
+
+					atomic.AddInt64(dlqMoved, 1)
+					return
+				}
+
+				orderID, ok := msg.Values["order_id"].(string)
+				if !ok || orderID == "" {
+					return
+				}
+				seqStr, ok := msg.Values["seq"].(string)
+				if !ok {
+					return
+				}
+				seq, err := strconv.ParseInt(seqStr, 10, 64)
+				if err != nil {
+					return
+				}
+
+				if err := processFn(orderID, seq); err != nil {
+					return
+				}
+
+				if err := s.rdb.XAck(actx, StreamKey, PaymentGroup, msg.ID).Err(); err != nil {
+					log.Printf("Failed to XAck %s: %v", msg.ID, err)
+					return
+				}
+				atomic.AddInt64(recovered, 1)
+			}(msg, &recovered, &dlqMoved)
+
+		}
+		wg.Wait()
+		if nextStart == "0-0" {
+			break
+		} else {
+			start = nextStart
+		}
+	}
+
+	return recovered, dlqMoved, nil
+}
+
+// ============================================================================
+// AUTOMATED DAY 6 CRASH RECOVERY & DLQ CHAOS TEST HARNESS (DO NOT MODIFY)
 // ============================================================================
 func main() {
 	ctx := context.Background()
-	fmt.Println("\n🌊 Starting Day 5 Redis Streams, Consumer Group & PEL Test...")
+	fmt.Println("\n🚑 Starting Day 6 Crash Recovery (XAUTOCLAIM) & DLQ Chaos Test...")
 
 	const (
-		totalTickets = 50
-		totalFans    = 200
+		totalTickets = 10
+		maxRetries   = 3
+		minIdle      = 150 * time.Millisecond
 	)
 
 	svc, err := NewReservationService(ctx, totalTickets)
 	if err != nil {
 		log.Fatalf("Failed to init service: %v", err)
 	}
-
-	// 1. Idempotent Consumer Group Initialization (called twice on purpose!)
 	if err := svc.InitPaymentConsumerGroup(ctx); err != nil {
-		log.Fatalf("InitPaymentConsumerGroup (1st call) failed: %v", err)
+		log.Fatalf("InitPaymentConsumerGroup failed: %v", err)
 	}
-	if err := svc.InitPaymentConsumerGroup(ctx); err != nil {
-		log.Fatalf("InitPaymentConsumerGroup (2nd call - must be idempotent!) failed: %v", err)
+
+	// 1. Enqueue 10 winning orders into the stream
+	for i := 1; i <= totalTickets; i++ {
+		orderID := fmt.Sprintf("order_%d", i)
+		idempKey := fmt.Sprintf("idemp_%d", i)
+		if _, err := svc.ClaimAndEnqueue(ctx, orderID, idempKey, 30*time.Second); err != nil {
+			log.Fatalf("ClaimAndEnqueue(%s) failed: %v", orderID, err)
+		}
 	}
-	fmt.Println("[STEP 1: CONSUMER GROUP] Initialized idempotently (2/2 calls succeeded).")
 
-	// 2. Concurrent Stampede -> Atomic Claim + Stream Enqueue
-	var wg sync.WaitGroup
-	var soldCount, soldOutCount, unexpected int64
-	for i := 1; i <= totalFans; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			orderID := fmt.Sprintf("order_%d", id)
-			idempKey := fmt.Sprintf("idemp_%d", id)
-			if _, err := svc.ClaimAndEnqueue(ctx, orderID, idempKey, 10*time.Second); err == nil {
-				atomic.AddInt64(&soldCount, 1)
-			} else if errors.Is(err, ErrSoldOut) {
-				atomic.AddInt64(&soldOutCount, 1)
-			} else {
-				atomic.AddInt64(&unexpected, 1)
-				log.Printf("Unexpected error: %v", err)
-			}
-		}(i)
-	}
-	wg.Wait()
-
-	streamLen, _ := svc.rdb.XLen(ctx, StreamKey).Result()
-	fmt.Printf("[STEP 2: ATOMIC CLAIM+ENQUEUE] Sold: %d/%d | SoldOut: %d | Stream XLen: %d (Expected: %d)\n",
-		soldCount, totalTickets, soldOutCount, streamLen, totalTickets)
-
-	// 3. Spin up 3 concurrent payment workers; intentionally fail 1st message to test PEL!
-	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	// 2. Run initial worker:
+	//    - order_1: simulates transient crash (fails once, will succeed on rescue!)
+	//    - order_2: simulates permanent Poison Pill (always fails -> must go to DLQ!)
+	//    - order_3..10: healthy (processed & ACKed immediately)
+	workerCtx, cancelWorker := context.WithCancel(ctx)
 	var (
-		workerWg       sync.WaitGroup
 		mu             sync.Mutex
 		processed      = make(map[string]int64)
-		crashedOnce    int32
-		crashedOrderID string
-		workerCounts   = make(map[string]int)
+		poisonAttempts int64
+		workerDone     = make(chan struct{})
 	)
 
-	for w := 1; w <= 3; w++ {
-		workerName := fmt.Sprintf("worker-%d", w)
-		workerWg.Add(1)
-		go func(name string) {
-			defer workerWg.Done()
-			err := svc.RunPaymentWorker(workerCtx, name, func(orderID string, seq int64) error {
-				// Simulate a single worker crash / Stripe failure on the very first message
-				if atomic.CompareAndSwapInt32(&crashedOnce, 0, 1) {
-					mu.Lock()
-					crashedOrderID = orderID
-					mu.Unlock()
-					return errors.New("simulated Stripe timeout / worker crash")
-				}
-				time.Sleep(5 * time.Millisecond) // Simulate payment processing
-				mu.Lock()
-				processed[orderID] = seq
-				workerCounts[name]++
-				mu.Unlock()
-				return nil
-			})
-			if err != nil {
-				log.Printf("Worker %s exited with error: %v", name, err)
+	go func() {
+		defer close(workerDone)
+		_ = svc.RunPaymentWorker(workerCtx, "doomed-worker-1", func(orderID string, seq int64) error {
+			if orderID == "order_1" {
+				return errors.New("simulated pod OOM crash on order_1")
 			}
-		}(workerName)
-	}
+			if orderID == "order_2" {
+				atomic.AddInt64(&poisonAttempts, 1)
+				return errors.New("permanent poison pill error on order_2")
+			}
+			mu.Lock()
+			processed[orderID] = seq
+			mu.Unlock()
+			return nil
+		})
+	}()
 
-	// Wait up to 5 seconds for the 49 healthy messages to finish processing
-	deadline := time.Now().Add(5 * time.Second)
+	// Wait until the 8 healthy orders are processed and the 2 failed ones are in PEL
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
+		pending, _ := svc.rdb.XPending(ctx, StreamKey, PaymentGroup).Result()
 		mu.Lock()
-		done := len(processed) == totalTickets-1
+		healthyDone := len(processed) == totalTickets-2
 		mu.Unlock()
-		if done {
+		if healthyDone && pending != nil && pending.Count == 2 {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
+	}
+	cancelWorker()
+	<-workerDone
+
+	pendingBefore, _ := svc.rdb.XPending(ctx, StreamKey, PaymentGroup).Result()
+	fmt.Printf("[STEP 1: INITIAL CRASH] Healthy ACKed: %d/8 | Stranded in PEL: %d (Expected: 2)\n",
+		len(processed), pendingBefore.Count)
+
+	// 3. Run periodic recovery sweeps as "rescue-worker-2"
+	var totalRecovered, totalDLQ int64
+	for pass := 1; pass <= 6; pass++ {
+		time.Sleep(minIdle + 40*time.Millisecond)
+
+		rec, dlq, err := svc.RecoverStuckPayments(ctx, "rescue-worker-2", minIdle, maxRetries, func(orderID string, seq int64) error {
+			if orderID == "order_2" {
+				atomic.AddInt64(&poisonAttempts, 1)
+				return errors.New("permanent poison pill error on order_2")
+			}
+			mu.Lock()
+			processed[orderID] = seq
+			mu.Unlock()
+			return nil
+		})
+		if err != nil {
+			log.Fatalf("RecoverStuckPayments pass %d failed: %v", pass, err)
+		}
+		totalRecovered += rec
+		totalDLQ += dlq
+
+		pendingNow, _ := svc.rdb.XPending(ctx, StreamKey, PaymentGroup).Result()
+		if pendingNow.Count == 0 {
+			break
+		}
 	}
 
-	cancelWorkers()
-	workerWg.Wait()
+	pendingAfter, _ := svc.rdb.XPending(ctx, StreamKey, PaymentGroup).Result()
+	dlqLen, _ := svc.rdb.XLen(ctx, DLQStreamKey).Result()
 
-	// 4. Audit Redis PEL (Pending Entries List)
-	pending, err := svc.rdb.XPending(ctx, StreamKey, PaymentGroup).Result()
-	if err != nil {
-		log.Fatalf("XPending check failed: %v", err)
-	}
+	fmt.Printf("[STEP 2: RECOVERY SWEEPS] Rescued: %d (Expected: 1) | Moved to DLQ: %d (Expected: 1)\n",
+		totalRecovered, totalDLQ)
+	fmt.Printf("[STEP 3: FINAL AUDIT] Healthy+Rescued: %d/9 | Final PEL: %d (Expected: 0) | DLQ XLen: %d (Expected: 1) | Poison Attempts: %d\n",
+		len(processed), pendingAfter.Count, dlqLen, poisonAttempts)
 
-	fmt.Printf("[STEP 3: 3 CONCURRENT WORKERS] Processed & ACKed: %d/%d | Distribution: %v\n",
-		len(processed), totalTickets-1, workerCounts)
-	fmt.Printf("[STEP 4: CRASH-SAFE PEL] Un-ACKed Order: %s | Redis XPENDING Count: %d (Expected: 1)\n",
-		crashedOrderID, pending.Count)
-
-	if soldCount == totalTickets &&
-		unexpected == 0 &&
-		streamLen == totalTickets &&
-		len(processed) == totalTickets-1 &&
-		pending.Count == 1 {
-		fmt.Println("✅ DAY 5 PASSED! Paste your implementation for a brutal Staff Engineer review.")
+	if len(processed) == totalTickets-1 &&
+		totalRecovered == 1 &&
+		totalDLQ == 1 &&
+		pendingAfter.Count == 0 &&
+		dlqLen == 1 {
+		fmt.Println("✅ DAY 6 PASSED! Paste your implementation for a brutal Staff Engineer review.")
 	} else {
-		fmt.Println("❌ DAY 5 FAILED! Check stream atomicity, consumer group setup, XACK logic, or graceful shutdown.")
+		fmt.Println("❌ DAY 6 FAILED! Check XAUTOCLAIM, delivery count inspection, DLQ handoff, and XACK logic.")
 	}
 }

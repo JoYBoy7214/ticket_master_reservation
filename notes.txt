@@ -16,3 +16,11 @@ Notes for reference or thing I found fascinating
 4) every single key passed into KEYS[...] of a Lua script must hash to the same slot. Your reserveHoldLuaScript touches {holds}:VIP_TICKETS, {holds}:zset, inventory:VIP_TICKETS (no tag!), and idemp_1 (no tag!). 
    Redis Cluster will immediately reject it with why ?
         so we don't have to block other cluster to provide atomic excution of lua script
+    
+5) What will happen to message that are read but never ack?
+        When a consumer read a message it will increament a counter so the same message will never deliver to the same consumer it will move to PEL so we need a background worker
+        which can read the messges in PEL using XAUTOCLIAM and decide to move it DLQ or not 
+
+6) What will happen if two pods or two RecoverStuckPayments run at sametime with same start in XAutoClaim?
+        since Redis is single threaded only one pods will execute at a time whatever the claimed messages will update it's idle time to 0 so next pods will always see the different message in PEL 
+        note we can prevent the race conditons only if minidle time is greater than 0

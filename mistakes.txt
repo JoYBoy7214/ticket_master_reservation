@@ -1,0 +1,26 @@
+Day-6
+
+The Empty if err != nil Before XAck = Silent Data Loss (-1.2 pts):
+
+Go
+   _, err = s.rdb.XAdd(actx, &redis.XAddArgs{ ... }).Result()
+   if err != nil {
+       // <--- EMPTY!
+   }
+   if err := s.rdb.XAck(actx, StreamKey, PaymentGroup, msg.ID).Err(); err != nil { ... }
+   
+If XAdd to DLQStreamKey fails (network blip, OOM, or Redis rejecting IdempotentAuto), your code falls straight through and ACKs the message anyway, permanently deleting the customer's order!
+
+Even with a return, two separate commands still leave a crash window between XAdd and XAck. Since StreamKey and DLQStreamKey share the {event:VIP_TICKETS} hash tag, you can execute XADD + XACK in one atomic Lua script (zero data loss, zero duplicates).
+
+Corrupted Payloads Waste Retries (-0.5 pts):
+
+When order_id or seq fails to parse, you return without moving it to the DLQ—forcing it to bounce around the PEL for maxRetries cycles even though malformed JSON/strings will never magically become valid. Route unparseable payloads straight to the DLQ immediately.
+
+Off-by-One on deliveryCount >= maxRetries (-0.3 pts):
+
+Look at your own test output: Poison Attempts: 2 when maxRetries was 3. Because XAUTOCLAIM increments RetryCount before returning the message, >= short-circuited the 3rd attempt. Use deliveryCount > maxRetries.
+
+Discarding Partial Progress (-0.3 pts):
+
+On ctx.Done() or an error in batch #2, return 0, 0, ... erases the recovered and dlqMoved counts from batch #1. Always return the accumulated recovered, dlqMoved.
